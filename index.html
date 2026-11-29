@@ -8397,7 +8397,7 @@ async function loadAssignmentsList() {
           ${a.status === 'passed' && !a.is_external && a.certificate_number ? `<a href="#" onclick="downloadAuthed('/api/certificates/${a.id}');return false;" class="text-blue-600 hover:underline text-xs font-semibold">Сертификат</a>
           <a href="#" onclick="downloadAuthed('/api/id-cards/${a.id}');return false;" class="text-indigo-600 hover:underline text-xs font-semibold">Удостоверение</a>` : ''}
           ${a.status === 'failed' ? `<button onclick="allowRetake(${a.id})" class="text-amber-600 hover:underline text-xs">Пересдача</button>` : ''}
-          ${state.user && state.user.role === 'superadmin' ? `<button onclick="delAssign(${a.id})" class="text-red-600 hover:underline text-xs">Удалить</button>` : ''}
+          ${canDeleteAssignment(a) ? `<button onclick="delAssign(${a.id})" class="text-red-600 hover:underline text-xs">Удалить</button>` : ''}
         </td>
       </tr>
     `).join('');
@@ -8900,9 +8900,16 @@ async function allowRetake(id, profileUserId) {
   window.scrollTo(0, y);
 }
 
+// Суперадмин — любую запись; администратор — только «Назначен» (не начат, не сдан)
+function canDeleteAssignment(a) {
+  if (!state.user || isObserverUser()) return false;
+  if (state.user.role === 'superadmin') return true;
+  return state.user.role === 'admin' && a && a.status === 'pending';
+}
 async function delAssign(id, profileUserId) {
-  if (!confirm('Удалить запись?')) return;
-  await api.deleteAssignment(id);
+  if (!confirm(_L('Удалить запись о назначении обучения?', 'Оқыту жазбасын жою керек пе?'))) return;
+  try { await api.deleteAssignment(id); }
+  catch (e) { alert(e.message || t('error_generic')); return; }
   // Удаляли из карточки сотрудника («История обучения») — обновляем именно её,
   // а не список всех назначений (которого на этой странице может и не быть).
   if (profileUserId) {
@@ -9875,7 +9882,7 @@ async function loadUserProfile(userId) {
                     ${a.status === 'passed' && !a.is_external && a.certificate_number ? `<a href="#" onclick="downloadAuthed('/api/certificates/${a.id}');return false;" class="text-blue-600 hover:underline text-xs font-semibold">${t('download_cert')}</a>
                     <a href="#" onclick="downloadAuthed('/api/id-cards/${a.id}');return false;" class="text-indigo-600 hover:underline text-xs font-semibold ml-2">${t('download_id_card')}</a>` : ''}
                     ${a.status === 'failed' && state.user && ['admin', 'superadmin'].includes(state.user.role) && !isObserverUser() ? `<button onclick="allowRetake(${a.id}, ${user.id})" class="text-amber-600 hover:underline text-xs font-semibold">Пересдача</button>` : ''}
-                    ${state.user && state.user.role === 'superadmin' ? `<button onclick="delAssign(${a.id}, ${user.id})" class="text-red-600 hover:underline text-xs font-semibold">Удалить</button>` : ''}
+                    ${canDeleteAssignment(a) ? `<button onclick="delAssign(${a.id}, ${user.id})" class="text-red-600 hover:underline text-xs font-semibold">Удалить</button>` : ''}
                   </td>
                 </tr>
               `).join('') : `<tr><td colspan="7" class="p-4 text-center text-slate-400">${t('no_data')}</td></tr>`}

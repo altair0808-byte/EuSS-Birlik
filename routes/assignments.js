@@ -847,8 +847,19 @@ router.post('/:id/allow-retake', authRequired, requireRole('admin', 'superadmin'
 
 // Delete assignment (удаление записи назначения/истории прохождения — только суперадмин;
 // обычным админам это действие недоступно намеренно, п. запроса)
-router.delete('/:id', authRequired, requireRole('superadmin'), async (req, res) => {
+// Удаление записи об обучении. Суперадмин — любую. Администратор — только «Назначен» (тест ещё не начат);
+// сданные, не сданные, начатые и исторические записи админ удалить не может (по своим видам обучения).
+router.delete('/:id', authRequired, requireRole('admin', 'superadmin'), requireAssignmentFunction((req) => req.params.id), async (req, res) => {
   try {
+    if (req.user.role !== 'superadmin') {
+      const cur = (await query('SELECT status FROM assignments WHERE id = $1', [req.params.id])).rows[0];
+      if (!cur) return res.status(404).json({ error: 'not_found', message: 'Запись не найдена' });
+      if (cur.status !== 'pending') {
+        return res.status(403).json({ error: 'forbidden', message: cur.status === 'passed'
+          ? 'Сотрудник уже успешно сдал — такую запись удалить нельзя'
+          : 'Администратор может удалить только запись со статусом «Назначен» (тест ещё не начат)' });
+      }
+    }
     let delInfo = null;
     try {
       const a = await query('SELECT user_id, course_id, protocol_number FROM assignments WHERE id = $1', [req.params.id]);
