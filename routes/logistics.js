@@ -380,6 +380,9 @@ router.get('/transport/:id/export.xlsx', authRequired, requireLogi('transport', 
     // длинные «Департамент» и «ЦЗ» — переносом, чтобы не вылезали за ячейку
     for (const a of ['C4', 'C5', 'G5', 'C6', 'G6']) { const c = ws.getCell(a); c.alignment = { ...(c.alignment || {}), wrapText: true, vertical: 'middle' }; }
     Object.assign(ws.pageSetup, { orientation: 'landscape', fitToPage: true, fitToWidth: 1, fitToHeight: 0, paperSize: 9 });
+    // ExcelJS пишет <pageSetUpPr> раньше <outlinePr> — Excel считает это повреждением («ошибка содержимого»).
+    // outlinePr в бланке не нужен (группировки нет) — убираем.
+    if (ws.properties) delete ws.properties.outlineProperties;
       return wb;
     };
 
