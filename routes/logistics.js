@@ -300,6 +300,11 @@ router.get('/transport/:id/export.xlsx', authRequired, requireLogi('transport', 
     const wb = new ExcelJS.Workbook();
     await wb.xlsx.readFile(path.join(__dirname, '..', 'templates', 'transport_request.xlsx'));
     const ws = wb.worksheets[0];
+    // Логотип хранится отдельно (рисунок внутри бланка из Excel библиотека не читает)
+    try {
+      const logo = wb.addImage({ buffer: require('fs').readFileSync(path.join(__dirname, '..', 'templates', 'logo_transport.png')), extension: 'png' });
+      ws.addImage(logo, { tl: { col: 1.003, row: 0.15 }, ext: { width: 162, height: 77 } });
+    } catch (e) { /* без логотипа */ }
     const clone = (o) => JSON.parse(JSON.stringify(o || {}));
     const proto = {};
     for (const side of ['L', 'R']) {
@@ -512,6 +517,10 @@ router.post('/housing/export.xlsx', authRequired, requireLogi('housing'), async 
     const wb = new ExcelJS.Workbook();
     await wb.xlsx.readFile(path.join(__dirname, '..', 'templates', 'accommodation.xlsx'));
     const ws = wb.worksheets[0];
+    try {
+      const logo = wb.addImage({ buffer: require('fs').readFileSync(path.join(__dirname, '..', 'templates', 'logo_accommodation.jpeg')), extension: 'jpeg' });
+      ws.addImage(logo, { tl: { col: 0.24, row: 0.04 }, ext: { width: 170, height: 100 } });
+    } catch (e) { /* без логотипа */ }
     const COLS = 17; // A..Q
     const rowStyle = []; for (let j = 1; j <= COLS; j++) rowStyle.push(JSON.parse(JSON.stringify(ws.getRow(4).getCell(j).style || {})));
     const rowHeight = ws.getRow(4).height;
