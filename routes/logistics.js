@@ -294,6 +294,7 @@ router.get('/transport/:id/export.xlsx', authRequired, requireLogi('transport', 
       return pts.map((p) => ({ point: p, list: data.passengers.filter((x) => x.direction === dir && x.point === p) })).filter((g) => g.list.length);
     };
 
+    const fromTemplate = async () => {
     // Бланк — точная копия присланной формы (templates/transport_request.xlsx): шапка как есть,
     // строки 8–11 — образец блока маршрута (Маршрут / Время / # ФИО Пропуск / строка пассажира).
     const wb = new ExcelJS.Workbook();
@@ -370,16 +371,49 @@ router.get('/transport/:id/export.xlsx', authRequired, requireLogi('transport', 
     for (let r = 8; r <= last; r++) ws.getCell('D' + r).style = clone(dStyle);
     try { ws.mergeCells(`D8:D${last}`); } catch (e) { /* одна строка */ }
     Object.assign(ws.pageSetup, { orientation: 'landscape', fitToPage: true, fitToWidth: 1, fitToHeight: 0, paperSize: 9 });
+      return wb;
+    };
 
+    // Запасной вариант (если бланк не прочитался): та же структура без оформления бланка
+    const plain = async () => {
+      const wb = new ExcelJS.Workbook();
+      const ws = wb.addWorksheet('Table');
+      ws.columns = [{ width: 4.7 }, { width: 46.6 }, { width: 22 }, { width: 1.3 }, { width: 4.4 }, { width: 37.1 }, { width: 22 }];
+      const box = { top: { style: 'thin' }, left: { style: 'thin' }, bottom: { style: 'thin' }, right: { style: 'thin' } };
+      const put = (addr, v, bold, fmt) => { const c = ws.getCell(addr); c.value = v; c.border = box; c.font = { name: 'Calibri', size: 11, bold: !!bold }; c.alignment = { vertical: 'middle', wrapText: true }; if (fmt) c.numFmt = fmt; };
+      const dt = (iso) => { const [yy, mm, dd] = String(iso).split('-').map(Number); return new Date(Date.UTC(yy, mm - 1, dd)); };
+      put('A3', 'Дата подачи заявки / Request Date', true); put('C3', dt(new Date(Date.now() + 5 * 3600e3).toISOString().slice(0, 10)), false, 'dd.mm.yyyy');
+      put('E3', 'Дата отправления / Departure Date', true); put('G3', dt(rq.d), false, 'dd.mm.yyyy');
+      put('A4', 'ФИО инициатора / Initiator Name', true); put('C4', `${initiator.last_name || ''} ${initiator.first_name || ''}`.trim());
+      put('E4', 'Тел# инициатора / Initiator Tel#', true); put('G4', S.request_phone || '');
+      put('A5', 'Департамент / Department', true); put('C5', S.request_department || '');
+      put('E5', 'ЦЗ / CC', true); put('G5', S.request_cc || '');
+      put('A6', 'Цель поездки / Travel Cause', true); put('C6', S.travel_cause || 'Crew change');
+      put('E6', 'Эл-почта инициатора / Initiator e-mail', true); put('G6', S.request_email || '');
+      for (const dir of ['in', 'out']) {
+        const C = dir === 'in' ? ['A', 'B', 'C'] : ['E', 'F', 'G'];
+        let r = 8;
+        for (const g of groups(dir)) {
+          const rt = routeOf(g.point), bus = busOf(dir, g.point);
+          put(C[0] + r, 'Маршрут / Route', true); put(C[2] + r, (dir === 'in' ? `${g.point} - Birlik` : `Birlik - ${g.point}`) + (bus.bus_number ? `  (Bus № ${bus.bus_number})` : ''), true); r++;
+          put(C[0] + r, 'Время отправления / Departure Time', true); put(C[2] + r, bus.dep_time || (dir === 'in' ? rt.in_time : rt.out_time) || ''); r++;
+          put(C[0] + r, '#', true); put(C[1] + r, 'ФИО пассажира / Passenger’s Name', true); put(C[2] + r, '#Пропуск / #Badge', true); r++;
+          g.list.forEach((p, i) => { put(C[0] + r, i + 1); put(C[1] + r, `${p.last_name} ${p.first_name}`.trim()); put(C[2] + r, String(p.tco_badge || '').trim() || 'new'); r++; });
+        }
+      }
+      return wb;
+    };
+    let buf;
+    try { buf = await (await fromTemplate()).xlsx.writeBuffer(); }
+    catch (e) { console.error('transport export: бланк не прочитан, делаю без оформления —', e && e.stack || e); buf = await (await plain()).xlsx.writeBuffer(); }
     const [y, m, d] = rq.d.split('-');
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition', `attachment; filename="${d}-${m}-${y}.xlsx"`);
     res.setHeader('Cache-Control', 'no-store');
-    await wb.xlsx.write(res);
-    res.end();
+    res.send(Buffer.from(buf));
   } catch (e) {
     console.error('transport export:', e);
-    if (!res.headersSent) res.status(500).json({ error: 'export_error', details: e.message });
+    if (!res.headersSent) res.status(500).json({ error: 'export_error', message: 'Не удалось сформировать Excel: ' + (e && e.message || e) });
   }
 });
 
@@ -459,6 +493,17 @@ router.post('/housing/export.xlsx', authRequired, requireLogi('housing'), async 
     if (!ids.length) return res.status(400).json({ error: 'bad_request', message: 'Выберите строки' });
     const r = await query(`${HOUSING_SELECT} WHERE h.id = ANY($1::bigint[]) ORDER BY h.check_in, u.last_name`, [ids]);
     const S = (await loadSettings()).settings;
+    const dt = (iso) => { if (!iso) return null; const [y, m, d] = iso.split('-').map(Number); return new Date(Date.UTC(y, m - 1, d)); };
+    const { transliterate } = require('../lib/fio');
+    const rowsVals = () => r.rows.map((h) => {
+      const badge = String(h.tco_badge || '').trim();
+      const cc = String(h.cost_center || '').trim();
+      const firstWord = String(h.first_name || '').trim().split(/\s+/)[0] || '';
+      return [S.company || 'EUSS', /^\d+$/.test(cc) ? Number(cc) : cc, S.direct_tco || 'Yes', transliterate(`${h.last_name} ${firstWord}`.trim()),
+        badge ? (/^\d+$/.test(badge) ? Number(badge) : badge) : 'new', h.position || '', h.room_type ? h.room_type + ' ' : 'double ', h.gender || '', h.room_number || '',
+        dt(h.check_in), dt(h.check_out), h.b2b || '', h.nationality || 'Kazakhstan', h.comment || '', h.birlik_comment || '', h.alcohol_test || '', h.contact || ''];
+    });
+    const fromTemplate = async () => {
     // Бланк — точная копия присланной формы (templates/accommodation.xlsx): шапка 1–3, строка 4 — образец строки
     const wb = new ExcelJS.Workbook();
     await wb.xlsx.readFile(path.join(__dirname, '..', 'templates', 'accommodation.xlsx'));
@@ -466,28 +511,39 @@ router.post('/housing/export.xlsx', authRequired, requireLogi('housing'), async 
     const COLS = 17; // A..Q
     const rowStyle = []; for (let j = 1; j <= COLS; j++) rowStyle.push(JSON.parse(JSON.stringify(ws.getRow(4).getCell(j).style || {})));
     const rowHeight = ws.getRow(4).height;
-    const dt = (iso) => { if (!iso) return null; const [y, m, d] = iso.split('-').map(Number); return new Date(Date.UTC(y, m - 1, d)); };
-    const { transliterate } = require('../lib/fio');
-    r.rows.forEach((h, i) => {
+    rowsVals().forEach((vals, i) => {
       const row = ws.getRow(4 + i);
-      const badge = String(h.tco_badge || '').trim();
-      const cc = String(h.cost_center || '').trim();
-      const firstWord = String(h.first_name || '').trim().split(/\s+/)[0] || '';
-      const vals = [S.company || 'EUSS', /^\d+$/.test(cc) ? Number(cc) : cc, S.direct_tco || 'Yes', transliterate(`${h.last_name} ${firstWord}`.trim()),
-        badge ? (/^\d+$/.test(badge) ? Number(badge) : badge) : 'new', h.position || '', h.room_type ? h.room_type + ' ' : 'double ', h.gender || '', h.room_number || '',
-        dt(h.check_in), dt(h.check_out), h.b2b || '', h.nationality || 'Kazakhstan', h.comment || '', h.birlik_comment || '', h.alcohol_test || '', h.contact || ''];
       vals.forEach((v, j) => { const c = row.getCell(j + 1); c.style = JSON.parse(JSON.stringify(rowStyle[j])); c.value = v === '' ? null : v; });
       if (rowHeight) row.height = rowHeight;
     });
+      return wb;
+    };
+
+    const plain = async () => {
+      const wb = new ExcelJS.Workbook();
+      const ws = wb.addWorksheet('Accommodation form');
+      const heads = ['Компания/Company name', 'Центр затрат/Cost centr', 'Прямой подрядчик TCO или нет/ Direct TCO contractor or not', 'Имя Фамилия/Name, Surname',
+        'Номер пропуска/ Badge number', 'Должность/Position', 'Запрашиваемый тип комнаты/Requested room type', 'Пол/Gender', 'Номер комнаты/Room number',
+        'Дата/время заезда/Check-in date & time', 'Дата/время выезда/Check-out date & time', 'Сменщик/B2b', 'Гражданство/Nationality', 'Комментарии/Comments',
+        'Комментарии от Бирлик/Comments from Birlik', 'Алкотест/ Alcohol test', 'Контактные данные/Contact details'];
+      ws.getRow(3).values = heads; ws.getRow(3).font = { bold: true };
+      ws.getCell('A1').value = 'Заявка на предоставление Услуг по проживанию, питанию и медицинскому освидетельствованию';
+      ws.getCell('A2').value = 'Reservation Request for accommodation, catering services and medical assessments';
+      ws.columns = heads.map(() => ({ width: 18 }));
+      rowsVals().forEach((vals, i) => { const row = ws.getRow(4 + i); vals.forEach((v, j) => { const c = row.getCell(j + 1); c.value = v === '' ? null : v; if (v instanceof Date) c.numFmt = 'dd.mm.yyyy'; }); });
+      return wb;
+    };
+    let buf;
+    try { buf = await (await fromTemplate()).xlsx.writeBuffer(); }
+    catch (e) { console.error('housing export: бланк не прочитан, делаю без оформления —', e && e.stack || e); buf = await (await plain()).xlsx.writeBuffer(); }
     await query(`UPDATE housing_requests SET status = 'sent', updated_at = NOW() WHERE id = ANY($1::bigint[]) AND status = 'new'`, [ids]);
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition', `attachment; filename="Accommodation-${new Date().toISOString().slice(0, 10)}.xlsx"`);
     res.setHeader('Cache-Control', 'no-store');
-    await wb.xlsx.write(res);
-    res.end();
+    res.send(Buffer.from(buf));
   } catch (e) {
     console.error('housing export:', e);
-    if (!res.headersSent) res.status(500).json({ error: 'export_error', details: e.message });
+    if (!res.headersSent) res.status(500).json({ error: 'export_error', message: 'Не удалось сформировать Excel: ' + (e && e.message || e) });
   }
 });
 
