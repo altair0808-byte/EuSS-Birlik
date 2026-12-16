@@ -329,7 +329,8 @@ router.get('/transport/:id/export.xlsx', authRequired, requireLogi('transport', 
     ws.getCell('C6').value = S.travel_cause || 'Crew change';
     ws.getCell('G6').value = S.request_email || '';
 
-    // Каждый маршрут из настроек — блок, как в бланке; пустые строки с номерами оставляем (не меньше 2)
+    // Блок на каждое направление, где есть люди (пустые направления не печатаем — короче и понятнее).
+    // В заголовке маршрута — число пассажиров и № автобуса, если принимающий его указал.
     const drawSide = (dir, startRow) => {
       const side = dir === 'in' ? 'L' : 'R';
       const C = side === 'L' ? ['A', 'B', 'C'] : ['E', 'F', 'G'];
@@ -338,8 +339,9 @@ router.get('/transport/:id/export.xlsx', authRequired, requireLogi('transport', 
       const pts = [...new Set([...st.routes.map((x) => x.point), ...data.passengers.filter((x) => x.direction === dir).map((x) => x.point)])];
       for (const pt of pts) {
         const list = data.passengers.filter((x) => x.direction === dir && x.point === pt);
+        if (!list.length) continue;
         const rt = routeOf(pt), bus = busOf(dir, pt);
-        const title = (dir === 'in' ? `${pt}- Birlik ` : `Birlik - ${pt}`) + (bus.bus_number ? `  (Bus № ${bus.bus_number})` : '');
+        const title = (dir === 'in' ? `${pt} - Birlik` : `Birlik - ${pt}`) + `  ·  ${list.length} pax` + (bus.bus_number ? `  ·  Bus № ${bus.bus_number}` : '');
         ws.mergeCells(`${C[0]}${r}:${C[1]}${r}`);
         ws.getCell(C[0] + r).value = P.routeText; ws.getCell(C[0] + r).style = clone(P.route[0]);
         ws.getCell(C[2] + r).value = title; ws.getCell(C[2] + r).style = clone(P.route[1]);
@@ -350,7 +352,7 @@ router.get('/transport/:id/export.xlsx', authRequired, requireLogi('transport', 
         r++;
         C.forEach((c, i) => { ws.getCell(c + r).value = P.headText[i]; ws.getCell(c + r).style = clone(P.head[i]); });
         r++;
-        const n = Math.max(list.length, 2);
+        const n = list.length;
         for (let i = 0; i < n; i++) {
           const p = list[i];
           C.forEach((c, j) => { ws.getCell(c + r).style = clone(P.row[j]); });
@@ -367,9 +369,11 @@ router.get('/transport/:id/export.xlsx', authRequired, requireLogi('transport', 
     };
     const endIn = drawSide('in', 8);
     const endOut = drawSide('out', 8);
-    const last = Math.max(endIn, endOut) - 1;
+    const last = Math.max(endIn, endOut, 9) - 1;
     for (let r = 8; r <= last; r++) ws.getCell('D' + r).style = clone(dStyle);
     try { ws.mergeCells(`D8:D${last}`); } catch (e) { /* одна строка */ }
+    // длинные «Департамент» и «ЦЗ» — переносом, чтобы не вылезали за ячейку
+    for (const a of ['C4', 'C5', 'G5', 'C6', 'G6']) { const c = ws.getCell(a); c.alignment = { ...(c.alignment || {}), wrapText: true, vertical: 'middle' }; }
     Object.assign(ws.pageSetup, { orientation: 'landscape', fitToPage: true, fitToWidth: 1, fitToHeight: 0, paperSize: 9 });
       return wb;
     };
