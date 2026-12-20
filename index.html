@@ -2350,6 +2350,7 @@ async function loadTabContent() {
                 <button onclick="exportUsersForTraining()" class="w-full text-left px-3 py-2 rounded-lg hover:bg-emerald-50">📤 ${_L('Выгрузить для обучения', 'Оқыту үшін шығару')}</button>
                 <button onclick="openBulkTrainingModal()" class="w-full text-left px-3 py-2 rounded-lg hover:bg-emerald-50">📥 ${_L('Загрузить обучение', 'Оқытуды жүктеу')}</button>`}
                 ${!isObserverUser() ? `<div class="border-t my-1.5"></div>
+                <button onclick="i1cOpen()" class="w-full text-left px-3 py-2 rounded-lg hover:bg-amber-50">🔄 ${_L('Сверка с 1С', '1С-пен салыстыру')}<span class="block text-[11px] text-slate-400">${_L('обновить только своих сотрудников из выгрузки 1С', '1С-тен тек өз қызметкерлерін жаңарту')}</span></button>
                 <button onclick="openFioRename()" class="w-full text-left px-3 py-2 rounded-lg hover:bg-violet-50">🔤 ${_L('Исправить ФИО и пропуска', 'ТАӘ мен рұқсатнамаларды түзету')}<span class="block text-[11px] text-slate-400">${_L('массово, например латиница → кириллица', 'жаппай, мысалы латын → кирилл')}</span></button>` : ''}
                 ${isSuperadminUser() ? `<div class="border-t my-1.5"></div>
                 <button onclick="openPositionRemap()" class="w-full text-left px-3 py-2 rounded-lg hover:bg-violet-50">🔁 ${_L('Порядок в должностях', 'Лауазымдарды реттеу')}<span class="block text-[11px] text-slate-400">${_L('массовая замена неверных должностей', 'лауазымдарды ауыстыру')}</span></button>` : ''}
@@ -4812,6 +4813,8 @@ const AUDIT_ACTION_LABELS = {
   password_changed: ['🔑', 'Сменил свой пароль'],
   medexam_removed: ['🏥', 'Сбросил ежегодный медосмотр'],
   medexam_imported: ['🏥', 'Загрузил ежегодные медосмотры из Excel'],
+  import_1c: ['🔄', 'Сверка с 1С: загрузил выгрузку'],
+  import_1c_confirm: ['🔄', 'Сверка с 1С: ответил «это этот человек / нет»'],
   positions_remapped: ['🔁', 'Заменил должности сотрудников из Excel'],
   fio_renamed: ['🔤', 'Исправил ФИО / пропуска сотрудников из Excel'],
   users_imported: ['📥', 'Импорт сотрудников из Excel'],
@@ -11419,6 +11422,152 @@ async function meSubmitImport(ev) {
   } catch (err) { out.innerHTML = `<div class="p-2 rounded bg-red-50 text-red-700">${esc(err.message || '')}</div>`; }
   btn.disabled = false;
 }
+// --- Сверка с 1С (сервер: routes/import1c.js) ---
+// Загружается выгрузка из 1С; обновляются только сотрудники, которые уже есть на сайте.
+// Точные совпадения — сразу; «чуть-чуть отличается» — вопрос «Это этот человек?».
+const I1C = { data: null, answered: {}, busy: false };
+function i1cModal(html) {
+  mbModal(html);
+  const box = document.querySelector('#mbModal > div');
+  if (box) box.className = 'bg-white rounded-2xl shadow-2xl w-full max-w-4xl max-h-[92vh] overflow-y-auto p-5';
+}
+function i1cOpen() {
+  I1C.data = null; I1C.answered = {};
+  const m = document.getElementById('uExcelMenu'); if (m) m.classList.add('hidden');
+  i1cModal(`
+    <div class="flex justify-between items-start mb-2">
+      <h3 class="text-base font-bold text-slate-900">🔄 ${_L('Сверка с 1С', '1С-пен салыстыру')}</h3>
+      <button onclick="mbCloseModal()" class="text-slate-400 hover:text-slate-700 text-2xl leading-none">&times;</button>
+    </div>
+    <div class="text-xs text-slate-600 space-y-1 mb-3">
+      <p>${_L('Загрузите выгрузку из 1С (.xls или .xlsx) — можно со всеми сотрудниками компании. Сайт возьмёт из неё <b>только тех, кто уже есть на сайте</b>, новых не добавит.', '1С-тен шығарылған файлды жүктеңіз. Сайт тек сайтта бар қызметкерлерді алады, жаңаларын қоспайды.')}</p>
+      <p>✅ ${_L('Точное совпадение (№ пропуска, ФИО) — обновляется сразу.', 'Дәл сәйкестік — бірден жаңартылады.')} ❓ ${_L('Если данные немного отличаются — сайт спросит «Это этот человек?». Ответ запоминается, в следующий раз вопроса не будет.', 'Деректер сәл өзгеше болса — сайт сұрайды. Жауап есте сақталады.')}</p>
+      <p class="text-slate-400">${_L('Обновляется: № пропуска и пол (если на сайте пусто), ежегодный медосмотр (если в файле есть даты и на сайте нет более свежих). Отдел и должность не меняются.', 'Жаңартылады: рұқсатнама нөмірі, жынысы, жыл сайынғы медтексеру. Бөлім мен лауазым өзгермейді.')}</p>
+    </div>
+    <form onsubmit="i1cUpload(event)" class="space-y-3">
+      <input type="file" id="i1cFile" accept=".xls,.xlsx" required class="w-full text-sm border rounded p-2">
+      <label class="flex items-start gap-2 text-sm"><input type="checkbox" id="i1cRename" class="mt-1">
+        <span>${_L('При ответе «Да» исправлять ФИО на сайте как в 1С', '«Иә» деп жауап бергенде сайттағы ТАӘ-ні 1С-тегідей түзету')}
+        <span class="block text-[11px] text-slate-400">${_L('Фамилия и Имя (без отчества), например латиница → кириллица', 'Тегі мен аты (әкесінің атынсыз)')}</span></span></label>
+      <div class="flex justify-end gap-2 pt-2 border-t">
+        <button type="button" onclick="mbCloseModal()" class="px-4 py-2 border rounded-lg text-sm">${_L('Закрыть', 'Жабу')}</button>
+        <button type="submit" id="i1cBtn" class="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white font-semibold rounded-lg text-sm">🔄 ${_L('Сверить', 'Салыстыру')}</button>
+      </div>
+    </form>
+    <div id="i1cResult" class="mt-4 text-sm"></div>`);
+}
+async function i1cUpload(ev) {
+  ev.preventDefault();
+  const file = document.getElementById('i1cFile').files[0];
+  if (!file) return;
+  const btn = document.getElementById('i1cBtn'), out = document.getElementById('i1cResult');
+  const fd = new FormData(); fd.append('file', file);
+  btn.disabled = true; out.innerHTML = `<span class="text-slate-400">${t('loading')}</span>`;
+  try {
+    I1C.data = await api.req('/api/import-1c/upload', { method: 'POST', body: fd });
+    I1C.answered = {};
+    i1cRender();
+    if (typeof loadUsersList === 'function' && ['users', 'archive'].includes(state.tab)) loadUsersList();
+  } catch (err) { out.innerHTML = `<div class="p-2 rounded bg-red-50 text-red-700">${esc(err.message || '')}</div>`; }
+  btn.disabled = false;
+}
+function i1cUserLine(c) {
+  return `<b>${esc(c.name)}</b>${c.archived ? ` <span class="text-[10px] px-1.5 rounded bg-slate-200 text-slate-600">${_L('в архиве', 'мұрағатта')}</span>` : ''}
+    <span class="block text-[11px] text-slate-500">${esc(posLabel(c.position) || '—')} · ${esc(c.object || '—')} / ${esc(c.department || '—')} · ${_L('пропуск', 'рұқсатнама')}: ${c.badge ? esc(c.badge) : '—'}${c.me_exam ? ` · ${_L('медосмотр', 'медтексеру')} ${fmtDate(c.me_exam)}` : ''}</span>`;
+}
+function i1cQuestionHtml(q) {
+  const a = I1C.answered[q.qid];
+  const r = q.row;
+  const left = `<div class="text-[11px] uppercase tracking-wide text-slate-400 font-bold">${_L('В 1С', '1С-те')} (${_L('стр.', 'жол')} ${r.row})</div>
+    <div><b>${esc(r.fio)}</b><span class="block text-[11px] text-slate-500">${esc(r.pos || '—')} · ${esc(r.dept || '—')}${r.loc ? ' · ' + esc(r.loc) : ''} · ${_L('пропуск', 'рұқсатнама')}: ${r.badge ? esc(r.badge) : '—'}${r.exam ? ` · ${_L('медосмотр', 'медтексеру')} ${fmtDate(r.exam)}` : ''}</span></div>`;
+  if (a && a.done) {
+    const ok = a.same;
+    return `<div class="p-3 rounded-lg border ${ok ? 'border-emerald-200 bg-emerald-50' : 'border-slate-200 bg-slate-50'} text-xs">
+      ${ok ? `✅ <b>${esc(r.fio)}</b> → <b>${esc(a.name)}</b>${a.changes && a.changes.length ? ` · ${esc(a.changes.join('; '))}` : ''}${a.warnings && a.warnings.length ? `<span class="block text-amber-700">⚠ ${esc(a.warnings.join('; '))}</span>` : ''}`
+            : `✖ <b>${esc(r.fio)}</b> — ${_L('не наш сотрудник, пропущено', 'біздің қызметкер емес')}`}</div>`;
+  }
+  const rejected = (a && a.rejected) || [];
+  const cands = q.candidates.filter(c => !rejected.includes(c.id));
+  return `<div class="p-3 rounded-lg border ${q.kind === 'strong' ? 'border-sky-200 bg-sky-50/40' : 'border-amber-200 bg-amber-50/40'}">
+    <div class="text-[11px] font-semibold ${q.kind === 'strong' ? 'text-sky-700' : 'text-amber-700'} mb-2">❓ ${esc(q.reason)}</div>
+    <div class="grid md:grid-cols-2 gap-3 text-sm">
+      <div>${left}</div>
+      <div class="space-y-2">
+        <div class="text-[11px] uppercase tracking-wide text-slate-400 font-bold">${_L('На сайте', 'Сайтта')}</div>
+        ${cands.map(c => `<div class="flex items-start justify-between gap-2">
+          <div>${i1cUserLine(c)}</div>
+          <div class="flex gap-1 shrink-0">
+            <button type="button" ${I1C.busy ? 'disabled' : ''} onclick="i1cAnswer(${q.qid}, ${c.id}, true)" class="px-2.5 py-1 rounded-lg text-xs font-semibold bg-emerald-600 text-white hover:bg-emerald-700">${_L('Да, это он', 'Иә, осы')}</button>
+            <button type="button" ${I1C.busy ? 'disabled' : ''} onclick="i1cAnswer(${q.qid}, ${c.id}, false)" class="px-2.5 py-1 rounded-lg text-xs font-semibold border border-slate-300 hover:bg-slate-50">${_L('Нет', 'Жоқ')}</button>
+          </div></div>`).join('')}
+      </div>
+    </div></div>`;
+}
+function i1cRender() {
+  const out = document.getElementById('i1cResult');
+  const d = I1C.data;
+  if (!out || !d) return;
+  const open = d.questions.filter(q => !(I1C.answered[q.qid] && I1C.answered[q.qid].done));
+  const strongOpen = open.filter(q => q.kind === 'strong' && q.candidates.length === 1);
+  const chip = (cls, txt) => `<span class="px-2.5 py-1 rounded-full text-xs font-semibold ${cls}">${txt}</span>`;
+  const autoRows = d.auto.map(a => `<tr class="border-t align-top">
+      <td class="px-2 py-1">${esc(a.user.name)}<span class="block text-[11px] text-slate-400">1С: ${esc(a.row.fio)}</span></td>
+      <td class="px-2 py-1 text-[11px] text-slate-500">${esc(a.why)}</td>
+      <td class="px-2 py-1 text-[11px]">${a.changes.length ? esc(a.changes.join('; ')) : `<span class="text-slate-400">${_L('без изменений', 'өзгеріссіз')}</span>`}
+        ${a.warnings.length ? `<span class="block text-amber-700">⚠ ${esc(a.warnings.join('; '))}</span>` : ''}
+        ${a.pos_diff ? `<span class="block text-slate-400">${_L('должность в 1С', '1С-тегі лауазым')}: ${esc(a.row.pos)}</span>` : ''}</td></tr>`).join('');
+  out.innerHTML = `
+    <div class="flex flex-wrap gap-2 mb-3">
+      ${chip('bg-emerald-100 text-emerald-800', `✅ ${_L('Найдено автоматически', 'Автоматты табылды')}: ${d.auto.length} (${_L('обновлено', 'жаңартылды')}: ${d.changed})`)}
+      ${chip(open.length ? 'bg-amber-100 text-amber-800' : 'bg-slate-100 text-slate-500', `❓ ${_L('Нужно подтвердить', 'Растау керек')}: ${open.length}`)}
+      ${chip('bg-slate-100 text-slate-600', `⏭ ${_L('Чужих в файле пропущено', 'Файлдағы бөгде қызметкерлер')}: ${d.skipped_count}`)}
+      ${chip(d.not_in_file.length ? 'bg-red-100 text-red-700' : 'bg-slate-100 text-slate-500', `⚠ ${_L('Есть на сайте, нет в 1С', 'Сайтта бар, 1С-те жоқ')}: ${d.not_in_file.length}`)}
+    </div>
+    ${d.has_dates && !d.can_medexam ? `<p class="text-xs text-amber-700 mb-2">${_L('Даты медосмотра в файле есть, но у вас нет функции «Ежегодный медосмотр» — они не внесены.', 'Медтексеру функциясы жоқ — күндер енгізілмеді.')}</p>` : ''}
+    ${d.questions.length ? `<div class="flex flex-wrap items-center justify-between gap-2 mb-2">
+        <h4 class="font-bold text-slate-900">❓ ${_L('Это этот человек?', 'Бұл осы адам ба?')}</h4>
+        ${strongOpen.length ? `<button type="button" ${I1C.busy ? 'disabled' : ''} onclick="i1cAllStrong()" class="px-3 py-1.5 rounded-lg text-xs font-semibold border border-sky-300 text-sky-700 hover:bg-sky-50" title="${esc(_L('Только голубые карточки: ФИО отличается лишь казахскими буквами, латиницей, ь/ъ или порядком слов, и кандидат один', 'Тек көк карточкалар'))}">✓ ${_L('Да для всех голубых', 'Барлық көктерге — Иә')} (${strongOpen.length})</button>` : ''}
+      </div>
+      <div class="space-y-2 mb-4">${d.questions.map(i1cQuestionHtml).join('')}</div>` : ''}
+    <details class="mb-2" ${d.questions.length ? '' : 'open'}><summary class="cursor-pointer font-semibold text-emerald-700">✅ ${_L('Найдены автоматически', 'Автоматты табылғандар')} (${d.auto.length})</summary>
+      ${d.auto.length ? `<div class="mt-1 max-h-72 overflow-y-auto border rounded"><table class="w-full text-left text-xs"><thead class="bg-slate-50 text-[11px] text-slate-500"><tr>
+        <th class="px-2 py-1">${_L('Сотрудник', 'Қызметкер')}</th><th class="px-2 py-1">${_L('Совпало по', 'Сәйкестік')}</th><th class="px-2 py-1">${_L('Что обновлено', 'Не жаңартылды')}</th></tr></thead><tbody>${autoRows}</tbody></table></div>` : `<p class="text-xs text-slate-400 mt-1">—</p>`}
+    </details>
+    <details class="mb-2"><summary class="cursor-pointer font-semibold text-red-700">⚠ ${_L('Есть на сайте, но нет в файле 1С', 'Сайтта бар, 1С файлында жоқ')} (${d.not_in_file.length})</summary>
+      <p class="text-[11px] text-slate-500 mt-1">${_L('Возможно уволен, переведён или ФИО записано совсем по-другому. Сайт ничего с ними не делал — проверьте вручную.', 'Мүмкін жұмыстан шыққан. Қолмен тексеріңіз.')}</p>
+      <div class="mt-1 max-h-60 overflow-y-auto border rounded p-2 bg-slate-50 space-y-1 text-xs">${d.not_in_file.map(c => `<div>${i1cUserLine(c)}</div>`).join('') || '—'}</div>
+    </details>`;
+}
+async function i1cSend(answers) {
+  const rename = !!(document.getElementById('i1cRename') || {}).checked;
+  I1C.busy = true; i1cRender();
+  try {
+    const r = await api.req('/api/import-1c/confirm', { method: 'POST', body: { preview_id: I1C.data.preview_id, answers, rename } });
+    (r.results || []).forEach(x => {
+      const q = I1C.data.questions.find(qq => qq.qid === x.qid);
+      if (!q) return;
+      const a = I1C.answered[x.qid] || (I1C.answered[x.qid] = { rejected: [] });
+      if (x.error) { a.done = true; a.same = false; return; }
+      if (x.same) {
+        const c = q.candidates.find(cc => cc.id === x.user_id);
+        Object.assign(a, { done: true, same: true, name: c ? c.name : '', changes: x.changes, warnings: x.warnings });
+      } else {
+        a.rejected.push(x.user_id);
+        if (x.closed) { a.done = true; a.same = false; }
+      }
+    });
+  } catch (err) { alert(err.message); }
+  I1C.busy = false; i1cRender();
+}
+function i1cAnswer(qid, userId, same) { if (!I1C.busy) i1cSend([{ qid, user_id: userId, same }]); }
+function i1cAllStrong() {
+  if (I1C.busy) return;
+  const list = I1C.data.questions.filter(q => q.kind === 'strong' && q.candidates.length === 1 && !(I1C.answered[q.qid] && I1C.answered[q.qid].done));
+  if (!list.length) return;
+  if (!confirm(_L(`Подтвердить «Да, это он» для ${list.length} голубых карточек?`, `${list.length} көк карточкаға «Иә» деп растау керек пе?`))) return;
+  i1cSend(list.map(q => ({ qid: q.qid, user_id: q.candidates[0].id, same: true })));
+}
+
 // Блок в карточке сотрудника / в кабинете сотрудника
 function meCardHtml(e, canEdit, userId) {
   if (!e || !e.applicable) return '';
