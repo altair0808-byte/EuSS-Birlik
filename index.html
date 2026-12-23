@@ -3903,23 +3903,33 @@ function dashUniqueCounts(courseIds) {
   });
   const valid = new Set(), overdue = new Set();
   latest.forEach(x => {
-    const isOverdue = isExpiredDate(x.next_test_date);
-    (isOverdue ? overdue : valid).add(x.user_id);
+    if (!isExpiredDate(x.next_test_date)) { valid.add(Number(x.user_id)); return; }
+    // просрочка — только там, где курс сотруднику обязателен (как в верхней карточке и в списке ниже)
+    if (x.course_required !== false) overdue.add(Number(x.user_id));
   });
-  return { valid: valid.size, overdue: overdue.size };
+  // Не обучены: курс обязателен, а успешной записи нет вообще
+  const untrained = new Set();
+  dashCourseStats.forEach(c => { if (courseIds.has(String(c.id))) (c.untrained_ids || []).forEach(id => untrained.add(Number(id))); });
+  // Каждый человек — только в одной графе: просрочено → не обучен → действует. Тогда сумма граф = «Всего».
+  overdue.forEach(id => { untrained.delete(id); valid.delete(id); });
+  untrained.forEach(id => valid.delete(id));
+  return { valid: valid.size, overdue: overdue.size, untrained: untrained.size };
 }
 function dashGroupStats(key) {
   const courses = dashGroupCourses(key);
   const ids = new Set(courses.map(c => String(c.id)));
-  let valid, overdue;
+  let valid, overdue, untrained;
   if (dashAssignData) {
-    ({ valid, overdue } = dashUniqueCounts(ids));
+    ({ valid, overdue, untrained } = dashUniqueCounts(ids));
   } else { // назначения не загрузились — приблизительно по сумме курсов
     valid = courses.reduce((n, c) => n + (c.trained_employees || 0), 0);
     overdue = courses.reduce((n, c) => n + (c.overdue || 0), 0);
+    untrained = courses.reduce((n, c) => n + (c.untrained || 0), 0);
   }
+  const total = courses.length ? (courses[0].total_employees || 0) : 0;
+  const rest = Math.max(0, total - valid - overdue - untrained);   // курс не обязателен и действующего обучения нет
   const missingMandatory = courses.some(c => c.is_mandatory && (c.untrained || 0) > 0);
-  return { courses, valid, overdue, missingMandatory };
+  return { courses, total, valid, overdue, untrained, rest, missingMandatory };
 }
 
 async function loadDashboardCourseStats() {
@@ -4021,16 +4031,24 @@ function dashGroupKpis(key) {
   const ids = new Set(st.courses.map(c => String(c.id)));
   const rows = (dashAssignData || []).filter(x => ids.has(String(x.course_id)));
   const uniq = pred => new Set(rows.filter(pred).map(x => x.user_id)).size;
+  if (dashGroupMode(key) === 'test') {
+    // Графы не пересекаются: действует + просрочено + не обучены + не обязателен = всего
+    const anyMandatory = st.courses.some(c => c.is_mandatory);
+    return [
+      { label: _L('Всего сотрудников', 'Барлық қызметкер'), value: st.total, cls: 'text-slate-900' },
+      { label: _L('Обучение действует', 'Оқу жарамды'), value: st.valid, cls: 'text-emerald-600' },
+      { label: _L('Просрочено', 'Мерзімі өткен'), value: st.overdue, cls: st.overdue > 0 ? 'text-red-600' : 'text-slate-400', click: st.overdue > 0 ? `dashShowOverdue('group','${key}')` : '' },
+      { label: _L('Не обучены', 'Оқымағандар'), value: st.untrained, cls: st.untrained > 0 ? 'text-violet-600' : 'text-slate-400', click: st.untrained > 0 ? `dashShowOverdue('group','${key}','untrained')` : '' },
+      { label: anyMandatory ? _L('Курс не обязателен', 'Курс міндетті емес') : _L('Нет обучения', 'Оқу жоқ'), value: st.rest, cls: 'text-slate-400' }
+    ];
+  }
   const k = [
     { label: _L('Курсов', 'Курс'), value: st.courses.length, cls: 'text-slate-900' },
     { label: _L('Обучение действует', 'Оқу жарамды'), value: st.valid, cls: 'text-emerald-600' },
     { label: _L('Просрочено', 'Мерзімі өткен'), value: st.overdue, cls: st.overdue > 0 ? 'text-red-600' : 'text-slate-400', click: st.overdue > 0 ? `dashShowOverdue('group','${key}')` : '' }
   ];
   const mode = dashGroupMode(key);
-  if (mode === 'test') {
-    k.push({ label: _L('Ожидают теста', 'Тест күтеді'), value: uniq(x => x.status === 'pending' || x.status === 'in_progress'), cls: 'text-amber-600' });
-    k.push({ label: _L('Не сдали', 'Тапсырмады'), value: uniq(x => x.status === 'failed'), cls: 'text-red-600' });
-  } else if (mode === 'session') {
+  if (mode === 'session') {
     const pl = dashPlanned.filter(x => ids.has(String(x.course_id)));
     k.push({ label: _L('Групп запланировано', 'Жоспарланған топтар'), value: pl.length, cls: 'text-amber-600' });
     k.push({ label: _L('Записано в группы', 'Топтарға жазылған'), value: pl.reduce((n, x) => n + (x.members_count || 0), 0), cls: 'text-blue-600' });
@@ -4040,6 +4058,17 @@ function dashGroupKpis(key) {
     k.push({ label: _L('Записано в группы', 'Топтарға жазылған'), value: pl.reduce((n, x) => n + (x.members_count || 0), 0), cls: 'text-blue-600' });
   }
   return k;
+}
+
+// Ход тестирования: эти люди уже посчитаны в графах выше, поэтому показываем отдельной строкой, а не плитками
+function dashTestProgressHtml(key) {
+  const courses = dashGroupCourses(key);
+  const ids = new Set(courses.map(c => String(c.id)));
+  const rows = (dashAssignData || []).filter(x => ids.has(String(x.course_id)));
+  const uniq = pred => new Set(rows.filter(pred).map(x => x.user_id)).size;
+  const mand = courses.filter(c => c.is_mandatory);
+  return `<div class="mt-3 text-xs text-slate-600">${_L('Назначен тест, ещё не сдан', 'Тест тағайындалған, әлі тапсырылмаған')}: <b class="text-amber-600">${uniq(x => x.status === 'pending' || x.status === 'in_progress')}</b> · ${_L('Не сдали', 'Тапсырмады')}: <b class="text-red-600">${uniq(x => x.status === 'failed')}</b> <span class="text-slate-400">(${_L('уже учтены выше', 'жоғарыда есептелген')})</span></div>
+    ${mand.length ? `<div class="mt-1 text-[11px] text-slate-400">${mand.map(c => `${esc(dashCourseTitle(c))} — ${_L('обязателен для', 'міндетті')}: ${mandatoryForLabel(c.mandatory_for)}`).join('; ')}</div>` : ''}`;
 }
 
 function renderDashCourseTabs() {
@@ -4059,7 +4088,7 @@ function renderDashCourseTabs() {
           ${st.missingMandatory ? `<span class="ml-auto text-[11px] font-bold px-1.5 py-0.5 rounded bg-red-100 text-red-700" title="${esc(_L('Есть сотрудники, не прошедшие обязательный курс', 'Міндетті курстан өтпеген қызметкерлер бар'))}">⚠</span>` : ''}
         </div>
         <div class="mt-1 text-[11px] text-slate-500 leading-tight">${esc(dashGroupHow(g.key))}</div>
-        <div class="mt-2 text-xs text-slate-600"><b>${st.courses.length}</b> ${_L('курс.', 'курс')} · <b class="text-emerald-600">${st.valid}</b> ${_L('действует', 'жарамды')} · <b class="${st.overdue > 0 ? 'text-red-600' : 'text-slate-400'}">${st.overdue}</b> ${_L('просроч.', 'мерзімі өткен')}</div>
+        <div class="mt-2 text-xs text-slate-600">${dashGroupMode(g.key) === 'test' ? `<b>${st.total}</b> ${_L('чел.', 'адам')}` : `<b>${st.courses.length}</b> ${_L('курс.', 'курс')}`} · <b class="text-emerald-600">${st.valid}</b> ${_L('действует', 'жарамды')} · <b class="${st.overdue > 0 ? 'text-red-600' : 'text-slate-400'}">${st.overdue}</b> ${_L('просроч.', 'мерзімі өткен')}${dashGroupMode(g.key) === 'test' ? ` · <b class="${st.untrained > 0 ? 'text-violet-600' : 'text-slate-400'}">${st.untrained}</b> ${_L('не обучены', 'оқымаған')}` : ''}</div>
       </div>`;
   }).join('') + (hasAdminFn('medbook') ? mbSwitcherCardHtml(dashMainGroup === 'medbook') : '')
     + (hasAdminFn('medexam') ? meSwitcherCardHtml(dashMainGroup === 'medexam') : '');
@@ -4125,6 +4154,7 @@ function renderDashCoursePanel() {
     const ids = new Set(list.map(x => String(x.id)));
     panelDiv.innerHTML = `
       <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-3">${dashGroupKpis(key).map(card).join('')}</div>
+      ${dashGroupMode(key) === 'test' ? dashTestProgressHtml(key) : ''}
       <div class="mt-2 text-[11px] text-slate-400">${_L('Сотрудники считаются по уникальным людям. Выберите курс, чтобы увидеть его статистику.', 'Қызметкерлер бірегей адамдар бойынша есептеледі. Статистиканы көру үшін курсты таңдаңыз.')}</div>
       ${dashGroupMode(key) !== 'test' ? dashPlannedHtml(ids) : ''}
       ${dashActionsHtml(key, null)}`;
@@ -4235,7 +4265,7 @@ function dashCourseUserSets(courseId) {
       if (!cur || tx > tc || (tx === tc && Number(x.id) > Number(cur.id))) latest.set(x.user_id, x);
     }
   });
-  latest.forEach((x, uid) => { if (isExpiredDate(x.next_test_date)) overdue.add(Number(uid)); });
+  latest.forEach((x, uid) => { if (isExpiredDate(x.next_test_date) && x.course_required !== false) overdue.add(Number(uid)); });
   return { overdue, pending };
 }
 
@@ -7408,8 +7438,8 @@ function expScopeChanged() {
 function setExpStatus(v) { expState.status = v; expScopeChanged(); }
 function clearExpScope() { dashExpAll = true; expScopeChanged(); }
 // Клик по цифре «Просрочено»: kind = 'all' | 'group' | 'course'
-function dashShowOverdue(kind, id) {
-  expState.status = 'overdue';
+function dashShowOverdue(kind, id, status) {
+  expState.status = status || 'overdue';
   if (kind === 'all') { dashExpAll = true; dashSelectedCourseId = null; }
   else if (kind === 'group') { dashExpAll = false; dashMainGroup = id; dashSelectedCourseId = null; }
   else if (kind === 'course') {
@@ -10777,7 +10807,7 @@ function mbSwitcherCardHtml(on) {
         ${alert ? `<span class="ml-auto text-[11px] font-bold px-1.5 py-0.5 rounded bg-red-100 text-red-700">⚠</span>` : ''}
       </div>
       <div class="mt-1 text-[11px] text-slate-500 leading-tight">${esc(_L('Санкнижки: по должностям, срок 6 или 12 мес.', 'Санкнижкалар: лауазым бойынша, мерзімі 6 немесе 12 ай'))}</div>
-      <div class="mt-2 text-xs text-slate-600"><b>${s.total}</b> ${_L('чел.', 'адам')} · <b class="text-emerald-600">${s.valid + s.soon}</b> ${_L('действует', 'жарамды')} · <b class="${s.overdue > 0 ? 'text-red-600' : 'text-slate-400'}">${s.overdue}</b> ${_L('просроч.', 'мерзімі өткен')}</div>
+      <div class="mt-2 text-xs text-slate-600"><b>${s.total}</b> ${_L('чел.', 'адам')} · <b class="text-emerald-600">${s.valid + s.soon}</b> ${_L('действует', 'жарамды')} · <b class="${s.overdue > 0 ? 'text-red-600' : 'text-slate-400'}">${s.overdue}</b> ${_L('просроч.', 'мерзімі өткен')} · <b class="${s.no_date > 0 ? 'text-orange-600' : 'text-slate-400'}">${s.no_date}</b> ${_L('без данных', 'деректерсіз')}</div>
     </div>`;
 }
 
