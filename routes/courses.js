@@ -197,7 +197,16 @@ router.get('/stats/summary', authRequired, requireRole('admin', 'assistant', 'su
             AND NOT EXISTS (
               SELECT 1 FROM assignments a WHERE a.user_id = u.id AND a.course_id = c.id AND a.status = 'passed'
             )
-        ) ELSE NULL END AS untrained
+        ) ELSE NULL END AS untrained,
+        -- те же «не обученные» поимённо: дашборд считает по уникальным людям, а не суммой по курсам
+        CASE WHEN c.is_mandatory THEN ARRAY(
+          SELECT u.id::int FROM users u
+          WHERE u.role = 'employee' AND u.active = 1 AND ${ORG_SQL}
+            AND ${mandatoryForSql('c', 'u')}
+            AND NOT EXISTS (
+              SELECT 1 FROM assignments a WHERE a.user_id = u.id AND a.course_id = c.id AND a.status = 'passed'
+            )
+        ) ELSE NULL END AS untrained_ids
       FROM courses c
       ORDER BY c.title_ru
     `, scopedOrgParams(req));
